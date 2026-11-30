@@ -835,13 +835,48 @@ if (APP) {
   void APP.state().then((next) => { shellState = next; renderConnection(); applyOffline(); });
 }
 
+const QUOTA_VIEW_STORE = "clauderipple_quota_remaining";
+let quotaRemaining = false;
+try { quotaRemaining = localStorage.getItem(QUOTA_VIEW_STORE) === "true"; } catch { /* storage unavailable */ }
+
+function updateQuotaToggle(button) {
+  button.dataset.i18n = quotaRemaining ? "quota.showUsed" : "quota.showRemaining";
+  button.textContent = t(button.dataset.i18n);
+  button.setAttribute("aria-pressed", String(quotaRemaining));
+}
+
+const quotaToggle = $("#health-quota-toggle");
+updateQuotaToggle(quotaToggle);
+quotaToggle.addEventListener("click", () => {
+  quotaRemaining = !quotaRemaining;
+  try { localStorage.setItem(QUOTA_VIEW_STORE, String(quotaRemaining)); } catch { /* storage unavailable */ }
+  updateQuotaToggle(quotaToggle);
+  renderHealthProviders();
+  if (selectedProviderName) renderProviderDetail();
+});
+
+function quotaPercentText(used, window = "") {
+  const percent = Math.round(quotaRemaining ? Math.max(0, Math.min(100, 100 - used)) : used);
+  return t(quotaRemaining ? "quota.remainingLine" : "quota.line", { window, percent }).trim();
+}
+
+function quotaCreditsText(credits) {
+  if (!credits) return "";
+  if (credits.unlimited === true) return t("quota.creditsUnlimited");
+  const raw = credits.balance;
+  if (typeof raw !== "number" && (typeof raw !== "string" || !raw.trim())) return "";
+  const balance = Number(raw);
+  if (!Number.isFinite(balance) || (balance === 0 && credits.has_credits !== true)) return "";
+  return t("quota.creditsBalance", { balance: balance.toLocaleString(CURRENT_LANG, { maximumFractionDigits: 2 }) });
+}
+
 function quotaLine(name) {
   const quota = status && status.chatgpt && status.chatgpt.quota && status.chatgpt.quota[name];
   const primary = quota && quota.rate_limits && quota.rate_limits.primary;
-  if (!primary) return null;
+  if (!Number.isFinite(primary?.used_percent)) return null;
   // The usage figure is what anyone acts on. The reset countdown was a second number beside it
   // that nobody does anything with, so it is left out.
-  return t("health.quota", { percent: primary.used_percent, reset: "" });
+  return quotaPercentText(primary.used_percent);
 }
 /**
  * One line a person can read. Vendors answer with a JSON body and sometimes an escaped one inside
@@ -970,8 +1005,13 @@ function renderHealthProviders() {
   box.replaceChildren(...providers.map(([name, provider]) => {
     const live = status && status.providers && status.providers[name];
     const lines = [];
-    const quota = quotaLine(name);
-    if (quota) lines.push(el("span", { class: "cell-sub", text: quota }));
+    const chatgptAccounts = provider.type === "chatgpt" ? status?.chatgpt?.accounts?.[name] : null;
+    if (chatgptAccounts?.length) {
+      lines.push(el("div", { class: "cell-sub account-usage status-account-list" }, chatgptAccounts.map(statusChatgptAccount)));
+    } else {
+      const quota = quotaLine(name);
+      if (quota) lines.push(el("span", { class: "cell-sub", text: quota }));
+    }
     // Claude subscription accounts, one line each: the current login and every account added here.
     // Before the config has loaded the rows come from the status, which names the sign-in source
     // rather than the auth mode.
@@ -2831,7 +2871,7 @@ function providerOverview(name, provider) {
   return el("div", { class: "provider-panel" }, [
     connection,
     usedBy,
-    quota ? section(null, [cell(t("providers.usage"), el("span", { text: quota }))]) : null,
+    quota ? section(null, [cell(t(quotaRemaining ? "providers.remaining" : "providers.usage"), el("span", { text: quota }))]) : null,
     modelSummary,
   ]);
 }
@@ -3087,10 +3127,11 @@ function anthropicAccountsPanel(name, provider) {
 function chatgptQuotaText(quota) {
   const limits = quota && quota.rate_limits;
   if (!limits) return "";
-  return quotaWindowsText([limits.primary, limits.secondary]);
+  return quotaWindowsText([limits.primary, limits.secondary], quota.at);
 }
 /** The same line for any list of usage windows (`/api/limits` windows included). */
-function quotaWindowsText(windows) {
+function quotaWindowsText(windows, at) {
+  const readAt = Number.isFinite(at) ? at : Date.now();
   const windowName = (w) => {
     const minutes = w.window_minutes;
     if (!minutes) return "";
@@ -3099,11 +3140,12 @@ function quotaWindowsText(windows) {
     if (minutes === 300) return t("quota.window5h");
     return t("quota.windowHours", { hours: Math.round(minutes / 60) });
   };
-  return (windows || []).filter((w) => w && typeof w.used_percent === "number").map((w) => {
-    const line = t("quota.line", { window: windowName(w), percent: Math.round(w.used_percent) }).trim();
+  return (windows || []).filter((w) => w && Number.isFinite(w.used_percent)).map((w) => {
+    const line = quotaPercentText(w.used_percent, windowName(w));
     if (w.used_percent < 100) return line;
-    const at = typeof w.reset_after_seconds === "number" ? Date.now() + w.reset_after_seconds * 1000 : typeof w.reset_at === "number" ? w.reset_at * 1000 : null;
-    return at ? `${line} · ${t("quota.resetAt", { time: new Date(at).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) })}` : line;
+    const reset = Number.isFinite(w.reset_at) ? (w.reset_at > 1e12 ? w.reset_at : w.reset_at * 1000)
+      : Number.isFinite(w.reset_after_seconds) ? readAt + w.reset_after_seconds * 1000 : null;
+    return reset ? `${line} · ${t("quota.resetAt", { time: new Date(reset).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) })}` : line;
   }).join(" · ");
 }
 
@@ -3121,6 +3163,20 @@ function chatgptStateBadge(account) {
   if (account.state === "needs-verification") return el("span", { class: "badge warn", text: t("providers.googleVerifyNeeded") });
   if (account.state === "cooling") return el("span", { class: "badge warn", text: t("pool.coolingFor", { duration: durationText(account.cooldownSeconds) }) });
   return el("span", { class: "badge ok", text: account.inUse ? t("providers.chatgptInUse") : t("providers.chatgptStandby") });
+}
+
+function statusChatgptAccount(account) {
+  const readable = !account.paused && account.state !== "paused" && account.state !== "needs-login";
+  const quota = readable ? chatgptQuotaText(account.quota) : "";
+  const credits = readable ? quotaCreditsText(account.quota?.credits) : "";
+  return el("div", { class: "status-account" }, [
+    el("div", { class: "status-account-head" }, [
+      el("span", { text: account.label }),
+      chatgptStateBadge(account),
+    ]),
+    credits ? el("span", { class: "status-account-credits", text: credits }) : null,
+    quota ? el("span", { text: quota }) : null,
+  ]);
 }
 
 async function patchChatgptAccount(name, id, change) {
@@ -3163,6 +3219,7 @@ function renderChatgptAccountRows(target, data, name, generation) {
       actions.push(rename, remove);
     }
     const quota = chatgptQuotaText(account.quota);
+    const credits = quotaCreditsText(account.quota?.credits);
     const detail = [account.email && account.email !== account.label ? account.email : null, account.planType || null].filter(Boolean).join(" · ");
     const help = account.state === "needs-login" || account.state === "quarantined" ? t("providers.chatgptReauthHelp") : own ? t("providers.chatgptOwnHelp") : t("providers.chatgptCodexHelp");
     return el("article", { class: `cell account-card${account.inUse ? " current" : ""}` }, [
@@ -3170,6 +3227,7 @@ function renderChatgptAccountRows(target, data, name, generation) {
         el("strong", { text: account.label }),
         detail ? el("span", { class: "small", text: detail }) : null,
         quota ? el("p", { class: "small account-quota", text: quota }) : null,
+        credits ? el("span", { class: "small account-credits", text: credits }) : null,
         hint(help),
         actions.length ? el("div", { class: "account-card-actions" }, actions) : null,
       ]),
@@ -5525,11 +5583,12 @@ function modLookCard() {
 // ---- Logs ---------------------------------------------------------------------------
 
 let logsPanel = "requests";
-let requestRows = [];
+const recentRequests = { id: "requests", records: [], open: false, expandedId: null };
+const failedRequests = { id: "failed-requests", records: [], open: false, expandedId: null };
+const requestLists = [recentRequests, failedRequests];
 let knownRequestProviders = new Set();
 let requestProvider = "";
 let showCountTokens = false;
-let expandedRequestId = null;
 // The usage period. "hour" is the exact rolling hour; every other period reads the hourly history.
 const USAGE_PERIODS = ["hour", "today", "7d", "30d", "month", "all", "custom"];
 const USAGE_STORE = "clauderipple_logs_usage";
@@ -5855,8 +5914,8 @@ function requestDetail(record) {
   if (record.note) cells.push(el("div", { class: "request-note" }, [el("span", { class: "detail-label", text: t("logs.detail.note") }), el("span", { class: "detail-value", text: record.note })]));
   return el("tr", { class: "request-detail" }, [el("td", { colspan: "7" }, [el("div", { class: "request-detail-grid" }, cells)])]);
 }
-function requestRow(record) {
-  const row = el("tr", { class: "request-row", title: record.note || "", onclick: () => { expandedRequestId = expandedRequestId === record.id ? null : record.id; renderRequests(requestRows); } });
+function requestRow(record, onClick) {
+  const row = el("tr", { class: "request-row", title: record.note || "", onclick: onClick });
   // The requested name's `@effort` is the agent file's default, not what was sent: a marker can
   // override it, and `gpt-6-sol@medium` beside an effort of high read as a contradiction
   // (2026-09-23). The effort column is the sent value, so the source is shown without it.
@@ -5894,13 +5953,24 @@ function requestRow(record) {
   );
   return row;
 }
-function renderRequests(records) {
-  const scroll = $("#requests-table").closest(".logs-table-card");
+function renderRequests(list) {
+  const scroll = $(`#${list.id}-table`).closest(".logs-table-card");
   const left = scroll.scrollLeft;
-  const tbody = $("#requests-table tbody");
-  tbody.replaceChildren(...records.flatMap((record) => expandedRequestId === record.id ? [requestRow(record), requestDetail(record)] : [requestRow(record)]));
+  const tbody = $(`#${list.id}-table tbody`);
+  const records = list.open ? list.records : list.records.slice(0, 5);
+  tbody.replaceChildren(...records.flatMap((record) => {
+    const row = requestRow(record, () => {
+      list.expandedId = list.expandedId === record.id ? null : record.id;
+      renderRequests(list);
+    });
+    return list.expandedId === record.id ? [row, requestDetail(record)] : [row];
+  }));
   scroll.hidden = records.length === 0;
-  $("#requests-empty").hidden = records.length !== 0;
+  $(`#${list.id}-empty`).hidden = records.length !== 0;
+  const toggle = $(`#${list.id}-toggle`);
+  toggle.hidden = list.records.length <= 5;
+  toggle.textContent = t(list.open ? "logs.collapseRequests" : "logs.expandRequests");
+  toggle.setAttribute("aria-expanded", String(list.open));
   scroll.scrollLeft = left;
 }
 async function refreshRequests() {
@@ -5914,7 +5984,7 @@ async function refreshRequests() {
   $("#logs-range-caption").textContent = usageCaption(range, lastSummary && lastSummary.earliest);
   const summaryPath = range ? `/api/requests/summary?from=${range.from}&to=${range.to}` : "/api/requests/summary?since=3600";
   const suffix = provider ? `&provider=${encodeURIComponent(provider)}` : "";
-  const [records, summary] = await Promise.allSettled([api(`/api/requests?n=200${suffix}&kind=messages,image`), api(summaryPath), loadConfiguredProviders()]);
+  const [records, summary] = await Promise.allSettled([api(`/api/requests?n=200${suffix}&kind=messages,image&includeFailed=1`), api(summaryPath), loadConfiguredProviders()]);
   if (generation !== requestsGeneration) return;
   // Each half keeps its last good contents when its own call fails.
   if (summary.status === "fulfilled") {
@@ -5924,10 +5994,11 @@ async function refreshRequests() {
     renderModelUsage(lastSummary);
   }
   if (records.status === "fulfilled") {
-    requestRows = Array.isArray(records.value.requests) ? records.value.requests : [];
-    renderRequests(requestRows);
+    recentRequests.records = Array.isArray(records.value.requests) ? records.value.requests : [];
+    failedRequests.records = Array.isArray(records.value.failedRequests) ? records.value.failedRequests : recentRequests.records.filter((record) => !record.ok && !record.resent);
+    for (const list of requestLists) renderRequests(list);
   }
-  renderProviderFilter(lastSummary, requestRows);
+  renderProviderFilter(lastSummary, recentRequests.records);
 }
 async function refreshLogs() {
   if (logsPanel !== "raw") return;
@@ -5939,6 +6010,12 @@ async function refreshLogs() {
     box.replaceChildren(...text.split("\n").filter(Boolean).map(colorizeLogLine));
     if ($("#logs-autoscroll").checked || nearBottom) box.scrollTop = box.scrollHeight;
   } catch { /* preserve the last contents */ }
+}
+for (const list of requestLists) {
+  $(`#${list.id}-toggle`).addEventListener("click", () => {
+    list.open = !list.open;
+    renderRequests(list);
+  });
 }
 void refreshRequests();
 setInterval(() => { void refreshRequests(); void refreshLogs(); }, 3000);
