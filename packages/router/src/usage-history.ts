@@ -184,9 +184,26 @@ function legacyCost(bucket: HourBucket): Priced {
   return { cost: charge.usd, unpriced: 0, estimated: bucket.count };
 }
 
-/** The totals a bucket contributes to a summary: a legacy line is priced here, a stored one is read as stored. */
+/**
+ * The totals a bucket contributes to a summary. A legacy line (no stored cost) is priced here. A line
+ * whose cost was an estimate is priced here too, because an estimate is the price table's best guess
+ * at write time, not a bill: when the table later learns the model's cache-read rate (GPT-6.2 Astra
+ * was charged its full input price for every cached token until 2026-11-30), the hours already
+ * recorded would otherwise keep that overcharge for a week. Only a bucket whose cache read is
+ * official now is repriced, so a model the table still has no rate for keeps the figure it was
+ * written with. An hour's summed prompt is not one request's, so the base tier is used, as
+ * `legacyCost` does.
+ */
 function totalsOf(bucket: HourBucket): BucketTotals {
-  return bucket.legacy ? { ...bucket, ...legacyCost(bucket) } : bucket;
+  if (bucket.legacy) return { ...bucket, ...legacyCost(bucket) };
+  if (bucket.estimated === 0) return bucket;
+  const price = priceOf(bucket.p, bucket.m, 0);
+  if (!price?.cacheReadOfficial) return bucket;
+  const charge = chargeOf(price, { input: bucket.input, cached: bucket.cached, cacheWrite: bucket.cacheWrite, output: bucket.output });
+  // The requests that were estimated for their cache reads are not any more; one with a cache write
+  // the table still has no price for stays estimated.
+  const estimated = bucket.cacheWrite > 0 && !price.cacheWriteOfficial ? bucket.estimated : 0;
+  return { ...bucket, cost: charge.usd, estimated };
 }
 
 /** The same counting rules as `RequestLog.summary`, for one record. */
