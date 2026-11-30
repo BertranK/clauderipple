@@ -3159,7 +3159,11 @@ export function startAdmin(deps: AdminDeps): Promise<{ port: number; close(): vo
         // A comma-separated list so one call can ask for several kinds; unknown entries are ignored
         // and a list with nothing valid left means no filter.
         const kinds = kindValue === null ? [] : kindValue.split(",").filter((k): k is "messages" | "count_tokens" | "other" | "image" => k === "messages" || k === "count_tokens" || k === "other" || k === "image");
-        sendJson(res, 200, { requests: deps.requests.list(n, { ...(provider ? { provider } : {}), ...(kinds.length ? { kind: kinds } : {}), ...(session ? { session } : {}) }) });
+        const filter = { ...(provider ? { provider } : {}), ...(kinds.length ? { kind: kinds } : {}), ...(session ? { session } : {}) };
+        sendJson(res, 200, {
+          requests: deps.requests.list(n, filter),
+          ...(query.get("includeFailed") === "1" ? { failedRequests: deps.requests.list(n, { ...filter, failedOnly: true }) } : {}),
+        });
         return;
       }
       if (pathname === "/api/requests/summary" && method === "GET") {

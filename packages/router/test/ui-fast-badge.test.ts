@@ -13,7 +13,12 @@ const uiDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../ui"
 
 type FakeNode = { tag: string; className: string; textContent: string; attrs: Record<string, string>; children: FakeNode[] };
 type Record_ = { id: string; at: string; ms: number; kind: string; source: string; target: string; provider: string; ok: boolean; status: number; requestedTier?: string; servedTier?: string; effort?: string };
-type Builders = { requestRow: (record: Record_) => FakeNode; requestDetail: (record: Record_) => FakeNode };
+type Builders = {
+  requestRow: (record: Record_) => FakeNode;
+  requestDetail: (record: Record_) => FakeNode;
+  render: (id: string, records: Record_[], open?: boolean, expandedId?: string) => void;
+  rows: (id: string) => FakeNode[];
+};
 
 function sourceBetween(source: string, from: string, to: string): string {
   const start = source.indexOf(from);
@@ -35,7 +40,7 @@ function load(): Builders {
   const i18n = loadI18n();
   const code = [
     sourceBetween(app, "function el(", "// Inside the ClaudeRipple app"),
-    sourceBetween(app, "function totalInputOf", "function renderRequests"),
+    sourceBetween(app, "function totalInputOf", "async function refreshRequests"),
   ].join("\n");
   class Node_ {
     tag: string; className = ""; textContent = ""; attrs: Record<string, string> = {}; children: Node_[] = [];
@@ -47,13 +52,18 @@ function load(): Builders {
   }
   const document = { createElement: (tag: string) => new Node_(tag), createTextNode: (text: string) => Object.assign(new Node_("#text"), { textContent: text }) };
   const t = (key: string, vars?: Record<string, string | number>) => (i18n.en![key] ?? key).replace(/\{(\w+)\}/g, (_, name: string) => String(vars?.[name]));
+  const rendered = new Map<string, FakeNode[]>();
+  const scroll = { scrollLeft: 0, hidden: false };
   const stubs = {
     t, document, Node: Node_,
     timeOf: () => "12:00", formatSeconds: () => "1s", formatNumber: (n: number) => String(n),
     providerClass: () => "provider-chatgpt", providerLabel: (name: string) => name,
-    renderRequests: () => undefined, requestRows: [], expandedRequestId: null,
+    $: (selector: string) => selector.endsWith(" tbody")
+      ? { replaceChildren: (...nodes: FakeNode[]) => rendered.set(selector, nodes) }
+      : { closest: () => scroll, hidden: false, setAttribute() {} },
+    rows: (id: string) => rendered.get(`#${id}-table tbody`) ?? [],
   };
-  return new Function(...Object.keys(stubs), `${code}; return { requestRow, requestDetail };`)(...Object.values(stubs)) as Builders;
+  return new Function(...Object.keys(stubs), `${code}; return { requestRow, requestDetail, rows, render(id, records, open = false, expandedId) { renderRequests({ id, records, open, expandedId }); } };`)(...Object.values(stubs)) as Builders;
 }
 
 function walk(node: FakeNode, visit: (n: FakeNode) => void): void {
@@ -117,4 +127,18 @@ test("every dashboard language words the badge's tooltip and the tier line", () 
     assert.ok(dict["logs.detail.tier"], `${lang}: logs.detail.tier`);
   }
   assert.equal(i18n.ko!["logs.detail.tier"], "요청 등급 / 실제 등급");
+});
+
+test("recent and failed requests open independently, with a five-row preview", () => {
+  const { render, rows } = load();
+  const records = Array.from({ length: 200 }, (_, i) => ({ ...BASE, id: `req-${i}` }));
+  const failures = Array.from({ length: 200 }, (_, i) => ({ ...BASE, id: `failed-${i}`, ok: false, status: 429 }));
+  render("requests", records);
+  render("failed-requests", failures);
+  assert.equal(rows("requests").length, 5);
+  assert.equal(rows("failed-requests").length, 5);
+  render("failed-requests", failures, true, "failed-199");
+  assert.equal(rows("requests").length, 5);
+  assert.equal(rows("failed-requests").filter((row) => row.className === "request-row").length, 200);
+  assert.equal(rows("failed-requests").at(-1)?.className, "request-detail");
 });
